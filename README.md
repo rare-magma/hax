@@ -73,10 +73,9 @@ make install              # optional; may prompt for sudo
 `jansson`, `meson`, `ninja`, and `pkg-config` — plus `fzf`, which hax uses for `@file`
 completion when available. On other platforms, install those packages by hand and run `make`.
 
-For hacking on hax, `make symlink` links the freshly built binary into `~/.local/bin` so it
-stays on `PATH` across rebuilds. `make tests` additionally needs `tmux`, which drives the
-interactive scenarios (`scripts/install_deps.sh tests` installs it), and `make lint` needs
-`clang-format` and `clang-tidy` (`scripts/install_deps.sh lint` installs them).
+To run the latest source, `make symlink` links the built binary into `~/.local/bin`, so each
+`git pull && make` updates the `hax` on your `PATH`. To work on hax itself, see
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 The examples below use `hax` as if it is on `PATH`; after a plain build, use `./build/hax`.
 
@@ -105,6 +104,7 @@ Run hax from the project directory you want it to work in:
 hax                         # interactive REPL
 hax -p "list TODOs"         # run one prompt and print the final answer
 printf "explain x" | hax -p # read the prompt from stdin
+git diff | hax -p "review"  # ask about piped input
 hax -c                      # continue the latest session for this directory
 hax --resume                # pick a past session for this directory
 hax --resume=ID -p "next"   # resume a specific session in one-shot mode

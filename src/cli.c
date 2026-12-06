@@ -3,11 +3,14 @@
 
 /* getopt_long and struct option live in glibc's bits/getopt_ext.h, which the
  * include cleaner is told to ignore, so it cannot see this header being used. */
+#include <fcntl.h>
 #include <getopt.h> // IWYU pragma: keep
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #include "buf.h"
 #include "config.h"
@@ -16,6 +19,7 @@
 #include "session_picker.h"
 #include "version.h"
 #include "xalloc.h"
+#include "system/fd.h"
 #include "terminal/ansi.h"
 #include "terminal/interrupt.h"
 #include "terminal/theme.h"
@@ -32,8 +36,8 @@ static const struct help_option {
 } HELP_OPTIONS[] = {
     {"-p, --print",
      "Non-interactive mode. Runs the prompt to completion and prints the final assistant "
-     "message to stdout. The prompt comes from PROMPT positional arguments (joined with "
-     "spaces) when given, otherwise from stdin if stdin is not a terminal."},
+     "message to stdout. The prompt is the PROMPT arguments joined with spaces. Piped stdin "
+     "is added after them as context, or is the whole prompt when no PROMPT is given."},
     {"--json",
      "Non-interactive JSON output (implies -p): stream the run as JSON records on stdout, "
      "one per line, ending with a result record. Format reference: hax-sessions(5)."},
@@ -58,6 +62,9 @@ static const struct help_option {
      "Apply the named preset — a presets.NAME selection from the config file. Explicit "
      "selection flags win over the preset's values. The name may also be given right "
      "after 'hax' in place of this flag."},
+    {"--usage",
+     "Show account usage and exit: for the provider --provider or --preset selects, or else for "
+     "every provider with credentials that reports usage."},
     {"-h, --help", "Show this help and exit."},
     {"-v, --version", "Show version and exit."},
 };
@@ -161,6 +168,7 @@ enum cli_parse_result cli_parse(int argc, char **argv, struct cli_options *optio
         OPT_BARE,
         OPT_NO_SESSION,
         OPT_JSON,
+        OPT_USAGE,
     };
     static const struct option long_options[] = {
         {"help", no_argument, NULL, 'h'},
@@ -176,6 +184,7 @@ enum cli_parse_result cli_parse(int argc, char **argv, struct cli_options *optio
         {"model", required_argument, NULL, OPT_MODEL},
         {"effort", required_argument, NULL, OPT_EFFORT},
         {"preset", required_argument, NULL, OPT_PRESET},
+        {"usage", no_argument, NULL, OPT_USAGE},
         {NULL, 0, NULL, 0},
     };
 
@@ -239,6 +248,9 @@ enum cli_parse_result cli_parse(int argc, char **argv, struct cli_options *optio
             options->agent_options.json = 1;
             options->one_shot = 1;
             break;
+        case OPT_USAGE:
+            options->usage = 1;
+            break;
         case '?':
             fprintf(stderr, "Try 'hax --help' for usage.\n");
             return CLI_PARSE_ERROR;
@@ -282,6 +294,12 @@ enum cli_parse_result cli_parse(int argc, char **argv, struct cli_options *optio
                     "Try 'hax --help' for usage.");
         return CLI_PARSE_ERROR;
     }
+    if (options->usage && (options->one_shot || options->resume_mode != CLI_RESUME_NONE ||
+                           options->agent_options.raw || options->bare || options->no_session ||
+                           options->selection.model || options->selection.effort)) {
+        hax_err("--usage combines only with --provider or --preset");
+        return CLI_PARSE_ERROR;
+    }
 
     options->first_prompt_arg = optind;
     return CLI_PARSE_OK;
@@ -309,30 +327,47 @@ static char *join_arguments(int count, char **arguments)
     return output;
 }
 
-static char *read_stream(FILE *input)
+/* Pipes, files, and devices are read to EOF, since an idle pipe cannot be told from a slow
+ * producer. Other stdin, chiefly a socket a launcher leaves open, is read only if input arrives
+ * within the grace period, and then to EOF rather than truncated at a pause. */
+static int accompanying_input_arrives(int fd, int grace_ms)
 {
-    struct buf buffer;
-    buf_init(&buffer);
+    int flags = fcntl(fd, F_GETFL);
+    struct stat st;
+    if (flags < 0 || (flags & O_ACCMODE) == O_WRONLY || fstat(fd, &st) != 0)
+        return 0;
+    if (S_ISFIFO(st.st_mode) || S_ISREG(st.st_mode) || S_ISCHR(st.st_mode))
+        return 1;
 
-    char chunk[4096];
-    for (;;) {
-        size_t bytes_read = fread(chunk, 1, sizeof(chunk), input);
-        if (bytes_read > 0)
-            buf_append(&buffer, chunk, bytes_read);
-        if (bytes_read == sizeof(chunk))
-            continue;
-        if (ferror(input)) {
-            buf_free(&buffer);
-            return NULL;
-        }
-        break;
-    }
-
-    return buf_steal(&buffer);
+    if (fd_wait_readable(fd, grace_ms) > 0)
+        return 1;
+    hax_warn("stdin had no input within %d ms; continuing without it", grace_ms);
+    return 0;
 }
 
-int cli_read_prompt(const struct cli_options *options, int argc, char **argv, FILE *input,
-                    int input_is_tty, char **prompt)
+/* Take ownership of both parts, either of which may be NULL or empty. Piped text accompanying a
+ * prompt is fenced as context; on its own it is the prompt. Return NULL when both are empty. */
+static char *combine_prompt(char *typed, char *piped)
+{
+    if (typed && !*typed) {
+        free(typed);
+        typed = NULL;
+    }
+    if (piped && !*piped) {
+        free(piped);
+        piped = NULL;
+    }
+    if (!typed || !piped)
+        return typed ? typed : piped;
+
+    char *combined = xasprintf("%s\n\n<stdin>\n%s\n</stdin>", typed, piped);
+    free(typed);
+    free(piped);
+    return combined;
+}
+
+int cli_read_prompt(const struct cli_options *options, int argc, char **argv, int input_fd,
+                    int input_is_tty, int input_grace_ms, char **prompt)
 {
     *prompt = NULL;
     if (!options->one_shot)
@@ -340,32 +375,37 @@ int cli_read_prompt(const struct cli_options *options, int argc, char **argv, FI
     /* Resuming gives a missing prompt a meaning — continue the recorded conversation, like the
      * REPL's empty-send resume — so only a fresh run rejects it. */
     int resuming = options->resume_mode != CLI_RESUME_NONE;
+    int has_arguments = options->first_prompt_arg < argc;
 
-    if (options->first_prompt_arg < argc) {
-        *prompt =
-            join_arguments(argc - options->first_prompt_arg, argv + options->first_prompt_arg);
-    } else if (!input_is_tty) {
-        *prompt = read_stream(input);
-        if (!*prompt) {
-            hax_err("failed to read stdin");
-            return -1;
-        }
-    } else if (resuming) {
-        return 0;
-    } else {
+    if (!has_arguments && input_is_tty) {
+        if (resuming)
+            return 0;
         hax_err("-p requires a prompt (positional args or piped stdin)");
         return -1;
     }
 
-    if (!trim_prompt(*prompt)) {
-        free(*prompt);
-        *prompt = NULL;
-        if (resuming)
-            return 0;
-        hax_err("-p prompt is empty");
-        return -1;
+    char *typed = NULL;
+    if (has_arguments) {
+        typed = join_arguments(argc - options->first_prompt_arg, argv + options->first_prompt_arg);
+        trim_prompt(typed);
     }
-    return 0;
+
+    char *piped = NULL;
+    if (!input_is_tty && (!has_arguments || accompanying_input_arrives(input_fd, input_grace_ms))) {
+        piped = fd_read_all(input_fd, SIZE_MAX, FD_READ_WAIT, NULL, NULL);
+        if (!piped) {
+            hax_err("failed to read stdin");
+            free(typed);
+            return -1;
+        }
+        trim_prompt(piped);
+    }
+
+    *prompt = combine_prompt(typed, piped);
+    if (*prompt || resuming)
+        return 0;
+    hax_err("-p prompt is empty");
+    return -1;
 }
 
 static char *resolve_session_id(const char *cwd, const char *id)

@@ -4,8 +4,9 @@ Scenario files are standalone Python scripts, one per user-facing area, register
 `e2e_scenarios` in tests/meson.build. A file defines one test_* function per scenario and ends with
 `harness.main(globals())`, which runs them in order, reports each failure under its function's
 name, and exits 1 if any failed. Each run gets a scratch HOME and working directory (removed at
-process exit) and an environment stripped of inherited HAX_*/XDG_* settings, so scenarios neither
-depend on nor touch the developer's real configuration and sessions.
+process exit) and an environment stripped of inherited settings and credentials, with HTTP
+confined to loopback, so scenarios neither depend on nor touch the developer's real configuration,
+sessions, and accounts.
 
 HAX_BIN selects the binary under test; it defaults to build/hax so a file can also be run directly
 from the repo root, optionally naming the scenarios to run: `test_oneshot.py test_json_stream`.
@@ -36,7 +37,7 @@ import time
 import traceback
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -48,7 +49,7 @@ signal.signal(signal.SIGTERM, lambda signum, _: sys.exit(128 + signum))
 class Result:
     """Outcome of one binary run plus the scratch directory it ran in."""
 
-    def __init__(self, proc: subprocess.CompletedProcess, workdir: Path):
+    def __init__(self, proc: subprocess.CompletedProcess[str], workdir: Path) -> None:
         self.returncode = proc.returncode
         self.stdout = proc.stdout
         self.stderr = proc.stderr
@@ -77,11 +78,14 @@ def hermetic_env(home: Path) -> dict[str, str]:
     env = {
         key: value
         for key, value in os.environ.items()
-        if not key.startswith("HAX_") and not key.startswith("XDG_")
+        if not key.startswith(("HAX_", "XDG_")) and not key.endswith("_API_KEY")
     }
     env["HOME"] = str(home)
     # Never fork real power-management helpers (caffeinate / systemd-inhibit).
     env["HAX_KEEP_AWAKE"] = "0"
+    # Requests beyond the loopback fake endpoints fail at once.
+    env["http_proxy"] = env["https_proxy"] = "http://127.0.0.1:1"
+    env["no_proxy"] = "127.0.0.1,localhost,::1"
     return env
 
 
@@ -94,12 +98,13 @@ def make_home() -> tuple[Path, Path]:
 
 
 def hax_binary() -> Path:
-    # Resolve before any cwd switch so a relative HAX_BIN keeps meaning what
-    # the caller wrote.
+    # Resolve before any cwd switch so a relative HAX_BIN keeps meaning what the caller wrote.
     return Path(os.environ.get("HAX_BIN", str(REPO_ROOT / "build" / "hax"))).resolve()
 
 
-def mock_env(home: Path, mock_script: str, extra_env: dict[str, str] | None = None) -> dict[str, str]:
+def mock_env(
+    home: Path, mock_script: str, extra_env: dict[str, str] | None = None
+) -> dict[str, str]:
     """Environment for one run of the mock provider. `mock_script` is the script's text, indented
     like an expected screen block; docs/debugging.md describes its directives."""
     # One file per run: the provider rereads its script on every request, and runs may share home.
@@ -131,6 +136,7 @@ def run_oneshot(
         capture_output=True,
         encoding="utf-8",
         timeout=30,
+        check=False,
     )
     return Result(proc, workdir)
 
@@ -141,7 +147,7 @@ def spawn_hax(
     home: Path,
     workdir: Path,
     extra_env: dict[str, str] | None = None,
-) -> subprocess.Popen:
+) -> subprocess.Popen[str]:
     """Start `hax <args>` for scenarios that drive stdout and signals themselves."""
     # hax reads a prompt from a stdin that is not a terminal, so never hand it the runner's.
     return subprocess.Popen(
@@ -155,7 +161,7 @@ def spawn_hax(
     )
 
 
-def spawned_result(proc: subprocess.Popen, stdout: str, stderr: str, workdir: Path) -> Result:
+def spawned_result(proc: subprocess.Popen[str], stdout: str, stderr: str, workdir: Path) -> Result:
     """Package a finished spawn_hax() run so expect() can dump it on failure."""
     completed = subprocess.CompletedProcess(proc.args, proc.returncode, stdout, stderr)
     return Result(completed, workdir)
@@ -173,7 +179,7 @@ def _paint(sgr: str, text: str) -> str:
 class ScenarioFailure(Exception):
     """A failed check; `details` is the evidence main() prints below the description."""
 
-    def __init__(self, description: str, details: str = ""):
+    def __init__(self, description: str, details: str = "") -> None:
         super().__init__(description)
         self.details = details
 
@@ -190,7 +196,7 @@ def expect(condition: bool, description: str, result: Result | None = None) -> N
     raise ScenarioFailure(description, "\n".join(details))
 
 
-def main(namespace: dict) -> None:
+def main(namespace: dict[str, Any]) -> None:
     """Run the test_* functions in `namespace` in definition order, or only those named on the
     command line, and exit with the outcome. A failure ends only its own scenario, and each
     scenario's tmux servers and scratch directories go when it ends."""
@@ -332,7 +338,7 @@ class Terminal:
         workdir: Path | None = None,
         extra_env: dict[str, str] | None = None,
         size: tuple[int, int] = (80, 24),
-    ):
+    ) -> None:
         tmux = shutil.which("tmux")
         if tmux is None:
             print(
@@ -356,8 +362,8 @@ class Terminal:
         env.pop("TMUX", None)
         env.pop("TMUX_PANE", None)
         # A daemonized server starts panes up to 300ms late on macOS, while one kept in the
-        # foreground (-D) as our child starts them at once. Panes inherit the server's
-        # environment, so it starts with the scenario's.
+        # foreground (-D) as our child starts them at once. Panes inherit the server's environment,
+        # so it starts with the scenario's.
         self._server = subprocess.Popen(
             [*self._tmux, "-D"],
             env=env,
@@ -372,7 +378,9 @@ class Terminal:
         new_session += ["-x", str(columns), "-y", str(rows), "-c", str(workdir), command]
         deadline = time.monotonic() + 10
         while True:
-            proc = subprocess.run(new_session, env=env, capture_output=True, encoding="utf-8")
+            proc = subprocess.run(
+                new_session, env=env, capture_output=True, encoding="utf-8", check=False
+            )
             if proc.returncode == 0:
                 break
             if self._server.poll() is not None or time.monotonic() > deadline:
@@ -388,7 +396,7 @@ class Terminal:
     def close(self) -> None:
         """Stop the tmux server, unless HAX_E2E_KEEP kept it to inspect a failure."""
         if not self._keep:
-            subprocess.run([*self._tmux, "kill-server"], capture_output=True)
+            subprocess.run([*self._tmux, "kill-server"], capture_output=True, check=False)
             try:
                 self._server.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -402,6 +410,31 @@ class Terminal:
     def send(self, *keys: str) -> None:
         """Send named keys in tmux's spelling: Enter, Escape, C-c, BSpace, ..."""
         self._run("send-keys", "-t", "hax", "--", *keys)
+
+    def record_output(self) -> None:
+        """Record the bytes hax writes from now on, escape sequences included, for wait_output().
+        Earlier output is not recorded."""
+        self._output = scratch_dir() / "output"
+        self._output.touch()
+        self._run("pipe-pane", "-t", "hax", f"cat >> {shlex.quote(str(self._output))}")
+
+    def wait_output(self, data: bytes, count: int = 1, timeout: float = 10) -> bytes:
+        """Wait until the recorded output holds `data` at least `count` times, and return it."""
+        deadline = time.monotonic() + timeout
+        while True:
+            output = self._output.read_bytes()
+            if output.count(data) >= count:
+                return output
+            if time.monotonic() > deadline:
+                query = "#{pane_dead}:#{pane_dead_status}:#{pane_dead_signal}"
+                dead, status, signal_number = (
+                    self._run("display-message", "-p", "-t", "hax", query).strip().split(":")
+                )
+                state = "running"
+                if dead == "1":
+                    state = f"exited: status {status!r}, signal {signal_number!r}"
+                self._fail(f"output never held {data!r} {count} times (hax {state}): {output!r}")
+            time.sleep(0.01)
 
     def resize(self, columns: int, rows: int) -> None:
         """Resize the terminal and wait until hax would see the new size. tmux rewraps the rows

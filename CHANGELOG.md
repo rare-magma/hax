@@ -7,10 +7,39 @@ notes (see [docs/releasing.md](docs/releasing.md)).
 
 ## [Unreleased]
 
+### Added
+
+- Terminals that show program status (OSC 7501) now see whether hax is working, waiting for you,
+  done, or failed, and can mark the tab that needs you. The new `program_status` setting turns this
+  off.
+- `hax --usage` prints account usage without starting the REPL: for every provider with credentials
+  that reports usage, or for the one `--provider` or `--preset` names. It exits nonzero when a
+  report fails.
+- `hax -p` accepts piped input alongside a prompt and adds it as context, as in
+  `gh pr diff 123 | hax -p "any issues?"`.
+
 ### Changed
 
+- The shorter default system prompt emphasizes focused, readable changes and reviews that lead
+  with findings. It leaves the choice of checks to the task and your project's guidance.
+- The `edit` tool can also make several replacements to one file in a call, applied in order and
+  all or none. Models that made one edit per turn, GPT models especially, now change a file in
+  fewer turns, and models that edited through Python scripts edit natively, so you see diffs.
+- Prompt guidance favors separate tool calls over unrelated shell commands chained into one, so
+  each step shows on its own in the conversation and is easier to follow and steer.
+- The bell rings only when hax finishes or stops after the terminal window lost focus; in tmux,
+  that needs `set -g focus-events on`. `notify: bel` rings every time, as before. The bell also
+  replaces the desktop notification some terminals got before; `notify: osc9` brings that back, now
+  with a preview of the answer.
 - Interactive progress shows the latest reported context use and cumulative session spend. It
   marks estimated costs and shows the context percentage in red above 85%.
+
+### Fixed
+
+- `/usage` on `opencode-go` says when the API key has no Go subscription, instead of a generic
+  fetch failure.
+- Compaction recovers when a reply fills the context window, as on a local server with a small
+  context, instead of failing with "response incomplete: length".
 
 ## [0.7.0] - 2026-11-12
 

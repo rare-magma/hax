@@ -9,34 +9,32 @@ headers.
 ```sh
 make                                      # build (quiet; sets up build/ on first run)
 make tests                                # build + all tests (unit + e2e)
-make lint                                 # clang-format + style script + clang-tidy
-scripts/check.sh test <name>...           # build + selected tests (one or more names)
+make lint                                 # clang-format + style script + clang-tidy + ruff + ty
+scripts/check.py test <name>...           # build + selected tests (one or more names)
 ```
 
-`Makefile` delegates to `scripts/check.sh`, which drops routine runner progress but relays
-compiler and test diagnostics whether or not the phase succeeds, so a clean run is just a
-compact confirmation — prefer these over raw meson invocations to keep output small. The
-verbose equivalents (`meson compile -C build`, `meson test -C build --print-errorlogs`)
-remain available for per-test timings or full build logs.
+`Makefile` delegates to `scripts/check.py`, which relays diagnostics and one-line results but
+drops routine progress — prefer these over raw meson invocations to keep output small. `V=1`
+relays every runner's full output instead. Runs sharing a `BUILD_DIR` take turns, so name
+several tests in one `scripts/check.py test` call rather than starting checks in parallel.
 
-`make lint` is the single "is the code clean" gate: clang-format, the project style checks
-in `scripts/lint_style.py`, and clang-tidy. Failures say what to fix; the conventions they
-enforce are documented where they live (`.clang-format`, `.clang-tidy`, the script's
-docstring). Run `clang-format -i` on any C source/header you touch before reporting done.
+`make lint` is the single "is the code clean" gate. Failures say what to fix; the conventions
+behind them live in `.clang-format`, `.clang-tidy`, `ruff.toml`, `ty.toml`, and
+`scripts/lint_style.py`'s docstring. Run `clang-format -i` or `ruff format` on files you touch.
 
 `BUILD_DIR` selects the build directory; these presets are set up on first use. Any other
 name needs `meson setup <dir> <options>` first.
 
 | `BUILD_DIR` | Meson options | For |
 | --- | --- | --- |
-| `build` (default) | `debugoptimized` from `meson.build` | everyday build, test, lint |
-| `build-asan` | `-Db_sanitize=address,undefined` | memory errors, undefined behavior |
-| `build-tsan` | `-Db_sanitize=thread` | data races |
+| `build` (default) | `-Ddefault_library=shared`; `debugoptimized` from `meson.build` | everyday build, test, lint |
+| `build-asan` | `-Ddefault_library=shared -Db_sanitize=address,undefined -Db_lundef=false` | memory errors, undefined behavior |
+| `build-tsan` | `-Ddefault_library=shared -Db_sanitize=thread -Db_lundef=false` | data races |
 | `build-release` | `--buildtype=release` | extra inlining warnings; run before a release |
 
 ```sh
 BUILD_DIR=build-asan make tests
-BUILD_DIR=build-tsan scripts/check.sh test <name>
+BUILD_DIR=build-tsan scripts/check.py test <name>
 BUILD_DIR=build-release make
 ```
 
@@ -88,9 +86,10 @@ Core boundaries:
 
 - Keep shared primitives in small focused modules; there is no catch-all `util`. Extend the
   module whose contract a new helper fits, or give it a focused module of its own.
-- The canonical conversation state is the flat, provider-independent `struct item` log owned by
-  `struct agent_session`. Compaction appends a summary seed without deleting prior history; build
-  model-visible windows with `agent_session_context()` rather than slicing the raw log.
+- The canonical conversation state is the flat, provider-independent `struct item` log
+  (`src/item.h`) owned by `struct agent_session`. Compaction appends a summary seed without
+  deleting prior history; build model-visible windows with `agent_session_context()` rather than
+  slicing the raw log.
 - Provider adapters own native API protocols and wire JSON; shared transport owns HTTP/SSE
   mechanics. Adapters serialize `struct context` and emit provider-independent
   `struct stream_event`; agent behavior must not depend on native response shapes.
@@ -139,11 +138,11 @@ Extension workflows:
 
 Unit tests are plain C binaries using `tests/harness.h` (`EXPECT`, `EXPECT_STR_EQ`, `T_SKIP`,
 `T_REPORT`). Create scratch directories with the harness's `t_tempdir()`, which removes them at
-process exit; raw `mkdtemp` in tests fails `make lint`. The harness also removes inherited `HAX_*`
-variables before `main`, so a test sets the ones it depends on and need not unset the rest. To add a
-test, append its source to `test_sources` in `tests/meson.build`, grouped to mirror the production
-`sources` list. Test names are path-derived: `tools/test_read.c` becomes `tools/read`, and
-`test_buf.c` becomes `buf`.
+process exit; raw `mkdtemp` in tests fails `make lint`. The harness also isolates each test from the
+user's environment before `main`, so a test sets what it depends on and need not clear the rest. To
+add a test, append its source to `test_sources` in `tests/meson.build`, grouped to mirror the
+production `sources` list. Test names are path-derived: `tools/test_read.c` becomes `tools/read`,
+and `test_buf.c` becomes `buf`.
 
 End-to-end scenarios follow the same conventions in Python: standalone scripts under
 `tests/e2e/`, registered in `e2e_scenarios` in `tests/meson.build`. They run the built binary
@@ -229,4 +228,5 @@ Commit messages follow these patterns:
 Dependencies are declared in `meson.build`. Keep the footprint small; before adding one, read
 [`docs/philosophy.md`](docs/philosophy.md#small-dependency-footprint). Every new dependency must be
 in Debian main and either ship with macOS or be available via a single `brew install`. Do not add
-GPL libraries.
+GPL libraries. Tools that only `make lint` runs may come from Debian testing rather than stable,
+provided `make lint` skips them with a warning where they are missing.
